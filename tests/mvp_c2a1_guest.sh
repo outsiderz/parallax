@@ -122,10 +122,35 @@ leaseip="$(awk -v mac="$MAC" 'tolower($2)==mac {print $3}' "$D/leases")"
 test -n "$leaseip"
 test "$(printf '%s\n' "$leaseip" | wc -l)" -eq 1
 ip netns exec "$NS" ip addr add "$leaseip/24" dev "$CLIENT"
-ip netns exec "$SERVER_NS" ping -c 1 -W 2 -I "$HOST" "$leaseip" >/dev/null
-neigh="$(ip netns exec "$SERVER_NS" ip -4 neigh show to "$leaseip" dev "$HOST")"
+# The strict binding gate requires a live NUD REACHABLE record, not just a
+# successful ping or a manually forged kernel neighbour entry. Retry real
+# bidirectional traffic and log the actual kernel observation on failure.
+echo "DHCP BINDING: lease_ip=$leaseip expected_mac=$MAC"
+echo "DHCP CLIENT LINK: $(ip netns exec "$NS" ip -o link show "$CLIENT")"
 . /usr/share/parallax/binding_evidence.sh
-parallax_binding_evidence "$MAC" "$leaseip" local_lease "$neigh" "$D/leases" "$(date +%s)"
+bound=0
+for attempt in 1 2 3 4 5; do
+    ip netns exec "$SERVER_NS" ping -c 1 -W 2 -I "$HOST" "$leaseip" >/dev/null || {
+        echo "REACHABLE PROBE: attempt=$attempt ping failed"
+        sleep 1
+        continue
+    }
+    neigh="$(ip netns exec "$SERVER_NS" ip -4 neigh show to "$leaseip" dev "$HOST")"
+    echo "REACHABLE PROBE: attempt=$attempt actual_neighbour=$neigh"
+    if parallax_binding_evidence "$MAC" "$leaseip" local_lease "$neigh" "$D/leases" "$(date +%s)"; then
+        bound=1
+        break
+    fi
+    sleep 1
+done
+if [ "$bound" -ne 1 ]; then
+    echo 'FAIL: genuine DHCP lease exists but live kernel neighbour did not pass strict production parser'
+    echo "DHCP SERVER LINK: $(ip netns exec "$SERVER_NS" ip -o link show "$HOST")"
+    echo "DHCP CLIENT NEIGH: $(ip netns exec "$NS" ip -4 neigh show)"
+    echo 'DHCP SERVER LOG:'
+    cat "$D/dnsmasq.log"
+    exit 1
+fi
 echo "PASS: REAL dnsmasq DHCP ACK, active lease $MAC/$leaseip, REACHABLE neighbour, local_lease parser"
 cleanup
 sb_pid=
